@@ -52,6 +52,7 @@ import net.runelite.api.AmbientSoundComposition;
 import net.runelite.api.Client;
 import net.runelite.api.Deque;
 import net.runelite.api.GameState;
+import net.runelite.api.MidiRequest;
 import net.runelite.api.NPC;
 import net.runelite.api.NPCComposition;
 import net.runelite.api.Player;
@@ -188,8 +189,12 @@ public class AnnoyanceMutePlugin extends Plugin
 
 	int currentPlayerRegionId = -1;
 
-	// Music volume to restore when the house loading screen closes, -1 when nothing is muted
+	// Music volume to restore on the next client tick after muting a house jingle, -1 when nothing is muted
 	private int pohJingleRestoreVolume = -1;
+	// Set while the house loading screen is open, which is when the house entrance jingle starts
+	private boolean pohLoadingOpen;
+	// Set while a check for the house jingle is queued on the client thread
+	private boolean watchingPohJingle;
 
 	@Provides
 	AnnoyanceMuteConfig provideConfig(ConfigManager configManager)
@@ -212,6 +217,7 @@ public class AnnoyanceMutePlugin extends Plugin
 		soundEffects.clear();
 		soundEffectsById.clear();
 		clientThread.invoke(this::restoreAmbientSoundRandomSounds);
+		pohLoadingOpen = false;
 		clientThread.invoke(this::restorePohJingleVolume);
 		reloadScene();
 	}
@@ -361,14 +367,19 @@ public class AnnoyanceMutePlugin extends Plugin
 		}
 	}
 
-	// The house entrance jingle plays while the house loading screen is open. Music volume 0 stops it, and the
-	// volume is restored once the loading screen closes so the house music plays as normal
+	// The house entrance jingle starts while the house loading screen is open, so a jingle starting then is muted
 	@Subscribe
 	public void onWidgetLoaded(WidgetLoaded event)
 	{
-		if (event.getGroupId() == InterfaceID.POH_LOADING && config.mutePohJingle())
+		if (event.getGroupId() == InterfaceID.POH_LOADING)
 		{
-			mutePohJingle();
+			pohLoadingOpen = true;
+			// Checked each client tick only while the screen is open, so nothing runs the rest of the time
+			if (config.mutePohJingle() && !watchingPohJingle)
+			{
+				watchingPohJingle = true;
+				clientThread.invokeLater(this::watchPohJingle);
+			}
 		}
 	}
 
@@ -377,18 +388,61 @@ public class AnnoyanceMutePlugin extends Plugin
 	{
 		if (event.getGroupId() == InterfaceID.POH_LOADING && event.isUnload())
 		{
-			restorePohJingleVolume();
+			pohLoadingOpen = false;
 		}
+	}
+
+	// Runs again each client tick while it returns false. Volume 0 stops the jingle once it has started, and
+	// restoring on the next run lets the house music play straight away. Muting before the jingle starts instead
+	// holds the house music back for the jingle's length
+	private boolean watchPohJingle()
+	{
+		if (pohJingleRestoreVolume >= 0)
+		{
+			restorePohJingleVolume();
+			watchingPohJingle = false;
+			return true;
+		}
+
+		if (!pohLoadingOpen || !config.mutePohJingle())
+		{
+			watchingPohJingle = false;
+			return true;
+		}
+
+		if (isJinglePlaying())
+		{
+			mutePohJingle();
+			// Keep going to restore on the next run, unless music was already off and nothing was muted
+			if (pohJingleRestoreVolume < 0)
+			{
+				watchingPohJingle = false;
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private boolean isJinglePlaying()
+	{
+		List<MidiRequest> requests = client.getActiveMidiRequests();
+		if (requests == null)
+		{
+			return false;
+		}
+
+		for (MidiRequest request : requests)
+		{
+			if (request.isJingle())
+			{
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private void mutePohJingle()
 	{
-		// The Basic Wood jingle also plays in a cutscene in Daddy's Home, leave that one alone
-		if (client.getVarbitValue(VarbitID.CUTSCENE_STATUS) == 1)
-		{
-			return;
-		}
-
 		// getMusicVolume returns the music volume setting, which setMusicVolume does not change
 		int volume = client.getMusicVolume();
 		if (volume <= 0)
